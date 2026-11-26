@@ -98,6 +98,7 @@ pub struct Slider {
     axis: Axis,
     style: StyleRefinement,
     disabled: bool,
+    scroll_wheel: bool,
     accessibility_label: Option<SharedString>,
     reverse: bool,
     tab_stop: bool,
@@ -112,6 +113,7 @@ impl Slider {
             state: state.clone(),
             style: StyleRefinement::default(),
             disabled: false,
+            scroll_wheel: false,
             accessibility_label: None,
             reverse: false,
             tab_stop: true,
@@ -134,6 +136,13 @@ impl Slider {
     /// Set the disabled state of the slider, default: false
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Set whether the scroll wheel changes the value while the pointer is over
+    /// the slider, default: false.
+    pub fn scroll_wheel(mut self, scroll_wheel: bool) -> Self {
+        self.scroll_wheel = scroll_wheel;
         self
     }
 
@@ -302,6 +311,7 @@ impl RenderOnce for Slider {
         BaseSlider::new(&self.state)
             .axis(axis)
             .disabled(self.disabled)
+            .scroll_wheel(self.scroll_wheel)
             // Keep the current focus in the dispatch tree when the slider is
             // disabled while focused, so Tab can still leave in either direction.
             .when(!self.disabled || is_focused, |this| {
@@ -367,7 +377,10 @@ impl RenderOnce for Slider {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{AppContext as _, Context, Modifiers, Render, TestAppContext, point};
+    use gpui::{
+        AppContext as _, Context, Modifiers, Render, ScrollDelta, ScrollEvent, TestAppContext,
+        point,
+    };
 
     use super::*;
 
@@ -434,5 +447,81 @@ mod tests {
         let (cx, state) = harness(cx, true);
         cx.simulate_click(point(px(50.), px(12.)), Modifiers::default());
         cx.update(|_, cx| assert_eq!(state.read(cx).value(), SliderValue::Single(0.)));
+    }
+
+    #[gpui::test]
+    fn wheel_over_a_slider_inside_a_scroll_area_steps_it(cx: &mut TestAppContext) {
+        use crate::scroll::ScrollableElement as _;
+
+        struct ScrollHarness {
+            state: Entity<SliderState>,
+        }
+
+        impl Render for ScrollHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(200.)).h(px(100.)).overflow_y_scrollbar().child(
+                    div()
+                        .w_full()
+                        .h(px(400.))
+                        .child(Slider::new(&self.state).scroll_wheel(true)),
+                )
+            }
+        }
+
+        cx.update(crate::theme::init);
+        let state = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(100.)
+                .step(10.)
+                .default_value(50.)
+        });
+        let probe = state.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| ScrollHarness { state });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_event(ScrollEvent {
+            position: point(px(100.), px(12.)),
+            delta: ScrollDelta::Lines(point(0., 1.)),
+            ..Default::default()
+        });
+        cx.update(|_, cx| {
+            assert_eq!(probe.read(cx).value(), SliderValue::Single(60.));
+        });
+
+        let line_height = cx.update(|window, _| window.line_height());
+        cx.simulate_event(ScrollEvent {
+            position: point(px(100.), px(12.)),
+            delta: ScrollDelta::Pixels(point(px(0.), line_height)),
+            ..Default::default()
+        });
+        cx.update(|_, cx| {
+            assert_eq!(probe.read(cx).value(), SliderValue::Single(70.));
+        });
+    }
+
+    #[gpui::test]
+    fn scroll_wheel_opt_in_does_not_block_pointer(cx: &mut TestAppContext) {
+        struct WheelHarness {
+            state: Entity<SliderState>,
+        }
+
+        impl Render for WheelHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(100.))
+                    .h(px(24.))
+                    .child(Slider::new(&self.state).scroll_wheel(true))
+            }
+        }
+
+        cx.update(crate::theme::init);
+        let state = cx.new(|_| SliderState::new());
+        let probe = state.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| WheelHarness { state });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_click(point(px(50.), px(12.)), Modifiers::default());
+        cx.update(|_, cx| {
+            assert!((probe.read(cx).value().end() - 50.).abs() < 1.);
+        });
     }
 }

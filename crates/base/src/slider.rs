@@ -2,12 +2,13 @@ use crate::TestSupportExt as _;
 use std::ops::Range;
 
 use gpui::{
-    AccessibleAction, Along, AnyElement, App, AppContext as _, Axis, Bounds, Context, Div,
-    DragMoveEvent, Empty, Entity, EntityId, EventEmitter, FocusHandle, HitboxBehavior,
-    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
-    Orientation, ParentElement, Pixels, Point, Render, RenderOnce, Role, SharedString,
-    StatefulInteractiveElement, StyleRefinement, Styled, TouchDragEvent, TouchPhase, Window,
-    accesskit::ActionData, div, prelude::FluentBuilder as _, px,
+    AccessibleAction, Along, AnyElement, App, AppContext as _, Axis, Bounds, Context,
+    DispatchPhase, Div, DragMoveEvent, Empty, Entity, EntityId, EventEmitter, FocusHandle,
+    HitboxBehavior, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
+    MouseDownEvent, Orientation, ParentElement, Pixels, Point, Render, RenderOnce, Role,
+    ScrollDelta, ScrollEvent, ScrollSource, SharedString, StatefulInteractiveElement,
+    StyleRefinement, Styled, TouchDragEvent, TouchPhase, Window, accesskit::ActionData, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -187,6 +188,10 @@ pub struct SliderState {
     dragging: bool,
     /// The touch drag this slider claimed, while one is live.
     touch_drag: Option<TouchDrag>,
+    /// Fractional wheel or trackpad steps not yet applied to the value.
+    scroll_steps: f32,
+    /// Whether a live trackpad scroll gesture locked to the vertical axis.
+    scroll_vertical: Option<bool>,
 }
 
 /// A touch drag claimed by a slider.
@@ -211,6 +216,8 @@ impl SliderState {
             scale: SliderScale::default(),
             dragging: false,
             touch_drag: None,
+            scroll_steps: 0.0,
+            scroll_vertical: None,
         }
     }
 
@@ -427,6 +434,149 @@ impl SliderState {
         self.commit_thumb_value(value, window, cx);
     }
 
+    /// Handles one wheel event in the capture phase.
+    ///
+    /// Returns whether the slider takes the event, so the caller can keep the
+    /// scroll areas around it from scrolling too. A partial trackpad step is
+    /// taken so it can accumulate; a horizontal gesture, a touch pan, and a
+    /// wheel toward a bound are left to those areas.
+    fn handle_wheel(
+        &mut self,
+        axis: Axis,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let line_height = window.line_height();
+        let Some(vertical) = self.wheel_vertical(event, line_height) else {
+            return false;
+        };
+        if !vertical {
+            return false;
+        }
+        let start = self.value.is_range() && self.is_nearer_start(axis, event.position, cx);
+        let delta = event.delta.pixel_delta(line_height);
+        if self.wheel_at_bound(start, delta.y > px(0.)) {
+            return false;
+        }
+        self.scroll_by_wheel(start, event, window, cx);
+        true
+    }
+
+    /// Whether this event belongs to a vertical wheel gesture.
+    ///
+    /// A trackpad gesture locks the axis on its first event and keeps it
+    /// through momentum, so a diagonal move cannot alternate between the
+    /// slider and the page. A new gesture can lock the other axis. A mouse
+    /// wheel has no gesture phase and is decided per event.
+    fn wheel_vertical(&mut self, event: &ScrollEvent, line_height: Pixels) -> Option<bool> {
+        if matches!(event.source, ScrollSource::Touch) {
+            self.scroll_vertical = None;
+            return None;
+        }
+
+        let delta = event.delta.pixel_delta(line_height);
+        if delta.x == px(0.) && delta.y == px(0.) {
+            return None;
+        }
+        let vertical = delta.y.abs() >= delta.x.abs();
+        if matches!(event.delta, ScrollDelta::Lines(_)) {
+            self.scroll_vertical = None;
+            return Some(vertical);
+        }
+        match event.touch_phase {
+            TouchPhase::Started => {
+                self.scroll_vertical = Some(vertical);
+                Some(vertical)
+            }
+            _ => {
+                let vertical = self.scroll_vertical.unwrap_or(vertical);
+                self.scroll_vertical = Some(vertical);
+                Some(vertical)
+            }
+        }
+    }
+
+    /// Whether a wheel step toward `increase` cannot move the selected thumb,
+    /// so the scroll areas around the slider may keep the wheel.
+    fn wheel_at_bound(&self, start: bool, increase: bool) -> bool {
+        if !steppable(self.value, self.min, self.max) {
+            return true;
+        }
+        let (lower, upper) = match self.value {
+            SliderValue::Single(_) => (self.min, self.max),
+            SliderValue::Range(range_start, range_end) => {
+                if start {
+                    (self.min, range_end)
+                } else {
+                    (range_start, self.max)
+                }
+            }
+        };
+        let value = if start {
+            self.value.start()
+        } else {
+            self.value.end()
+        };
+        if increase {
+            value >= upper
+        } else {
+            value <= lower
+        }
+    }
+
+    /// Moves the selected thumb by whole wheel or trackpad steps.
+    ///
+    /// A wheel notch is one step; a trackpad's pixel delta is accumulated until
+    /// it reaches one. A partial step changes nothing but is kept for the next
+    /// event.
+    fn scroll_by_wheel(
+        &mut self,
+        start: bool,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let steps = self.wheel_steps(event, window.line_height());
+        if steps == 0.0 {
+            return;
+        }
+
+        // A positive y delta scrolls up, which raises the value.
+        self.step_thumb(start, steps * self.accessibility_step(), window, cx);
+    }
+
+    /// Whole wheel or trackpad steps in `event`, keeping the fractional
+    /// remainder for the next event. A change of direction drops the remainder
+    /// so a reversal takes effect immediately.
+    fn wheel_steps(&mut self, event: &ScrollEvent, line_height: Pixels) -> f32 {
+        if matches!(event.source, ScrollSource::Touch) {
+            return 0.0;
+        }
+
+        let delta = match event.delta {
+            ScrollDelta::Lines(delta) => delta.y,
+            ScrollDelta::Pixels(delta) => {
+                let line_height = line_height.as_f32();
+                if line_height <= 0.0 {
+                    return 0.0;
+                }
+                delta.y.as_f32() / line_height
+            }
+        };
+
+        if delta == 0.0 || !delta.is_finite() {
+            return 0.0;
+        }
+        if delta.signum() != self.scroll_steps.signum() {
+            self.scroll_steps = 0.0;
+        }
+        self.scroll_steps += delta;
+        let steps = self.scroll_steps.trunc();
+        self.scroll_steps -= steps;
+        steps
+    }
+
     fn handle_accessibility_set_value(
         &mut self,
         data: Option<&ActionData>,
@@ -613,6 +763,7 @@ pub struct Slider {
     state: Entity<SliderState>,
     axis: Axis,
     disabled: bool,
+    scroll_wheel: bool,
     accessibility_label: Option<SharedString>,
     focus: Option<FocusHandle>,
     base: Div,
@@ -625,6 +776,7 @@ impl Slider {
             state: state.clone(),
             axis: Axis::Horizontal,
             disabled: false,
+            scroll_wheel: false,
             accessibility_label: None,
             focus: None,
             base: div(),
@@ -649,6 +801,13 @@ impl Slider {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Set whether the scroll wheel changes the value while the pointer is over
+    /// the slider, default: false.
+    pub fn scroll_wheel(mut self, scroll_wheel: bool) -> Self {
+        self.scroll_wheel = scroll_wheel;
         self
     }
 
@@ -758,6 +917,31 @@ impl RenderOnce for Slider {
                 )
             })
             .children(self.children)
+            .when(self.scroll_wheel, |this| {
+                let state = self.state.clone();
+                this.child(
+                    gpui::canvas(
+                        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                        move |_, hitbox, window, _| {
+                            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                                if phase != DispatchPhase::Capture
+                                    || !hitbox.should_handle_scroll(window)
+                                {
+                                    return;
+                                }
+                                let consumed = state.update(cx, |state, cx| {
+                                    state.handle_wheel(axis, event, window, cx)
+                                });
+                                if consumed {
+                                    cx.stop_propagation();
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+            })
             .a11y_disabled(self.disabled)
     }
 }
@@ -1626,6 +1810,248 @@ mod tests {
     #[should_panic(expected = "`min` must be greater than 0")]
     fn legacy_logarithmic_validation_is_preserved() {
         let _ = SliderState::new().scale(SliderScale::Logarithmic);
+    }
+
+    #[test]
+    fn wheel_steps_accumulate_and_reset_on_reversal() {
+        let mut state = SliderState::new();
+        let lines = |y| ScrollEvent {
+            delta: ScrollDelta::Lines(gpui::point(0., y)),
+            ..Default::default()
+        };
+
+        assert_eq!(state.wheel_steps(&lines(0.25), px(20.)), 0.);
+        assert_eq!(state.wheel_steps(&lines(0.75), px(20.)), 1.);
+        assert_eq!(state.wheel_steps(&lines(-0.25), px(20.)), 0.);
+        assert_eq!(state.wheel_steps(&lines(-0.75), px(20.)), -1.);
+    }
+
+    #[test]
+    fn wheel_steps_convert_pixels_and_ignore_touch() {
+        let mut state = SliderState::new();
+        let pixels = |y| ScrollEvent {
+            delta: ScrollDelta::Pixels(gpui::point(px(0.), px(y))),
+            ..Default::default()
+        };
+
+        assert_eq!(state.wheel_steps(&pixels(10.), px(20.)), 0.);
+        assert_eq!(state.wheel_steps(&pixels(10.), px(20.)), 1.);
+
+        let touch = ScrollEvent {
+            delta: ScrollDelta::Lines(gpui::point(0., 1.)),
+            source: ScrollSource::Touch,
+            ..Default::default()
+        };
+        assert_eq!(state.wheel_steps(&touch, px(20.)), 0.);
+
+        let horizontal = ScrollEvent {
+            delta: ScrollDelta::Lines(gpui::point(1., 0.)),
+            ..Default::default()
+        };
+        assert_eq!(state.wheel_vertical(&horizontal, px(20.)), Some(false));
+    }
+
+    #[test]
+    fn wheel_axis_locks_for_a_trackpad_gesture() {
+        let mut state = SliderState::new();
+        let started = ScrollEvent {
+            delta: ScrollDelta::Pixels(gpui::point(px(0.), px(10.))),
+            touch_phase: TouchPhase::Started,
+            ..Default::default()
+        };
+        assert_eq!(state.wheel_vertical(&started, px(20.)), Some(true));
+
+        let diagonal = ScrollEvent {
+            delta: ScrollDelta::Pixels(gpui::point(px(30.), px(5.))),
+            touch_phase: TouchPhase::Moved,
+            ..Default::default()
+        };
+        assert_eq!(state.wheel_vertical(&diagonal, px(20.)), Some(true));
+
+        let ended = ScrollEvent {
+            delta: ScrollDelta::Pixels(gpui::point(px(0.), px(0.))),
+            touch_phase: TouchPhase::Ended,
+            ..Default::default()
+        };
+        assert_eq!(state.wheel_vertical(&ended, px(20.)), None);
+        assert_eq!(state.scroll_vertical, Some(true));
+
+        // Momentum keeps the gesture's axis even though x now dominates.
+        let momentum = ScrollEvent {
+            delta: ScrollDelta::Pixels(gpui::point(px(20.), px(5.))),
+            touch_phase: TouchPhase::Moved,
+            ..Default::default()
+        };
+        assert_eq!(state.wheel_vertical(&momentum, px(20.)), Some(true));
+
+        // A new gesture can lock the other axis.
+        let horizontal = ScrollEvent {
+            delta: ScrollDelta::Pixels(gpui::point(px(20.), px(1.))),
+            touch_phase: TouchPhase::Started,
+            ..Default::default()
+        };
+        assert_eq!(state.wheel_vertical(&horizontal, px(20.)), Some(false));
+    }
+
+    #[test]
+    fn wheel_at_bound_tracks_the_selected_thumb() {
+        let high = SliderState::new().min(0.).max(100.).default_value(100.);
+        assert!(high.wheel_at_bound(false, true));
+        assert!(!high.wheel_at_bound(false, false));
+
+        let low = SliderState::new().min(0.).max(100.).default_value(0.);
+        assert!(!low.wheel_at_bound(false, true));
+        assert!(low.wheel_at_bound(false, false));
+
+        let range = SliderState::new()
+            .min(0.)
+            .max(100.)
+            .default_value((0., 100.));
+        assert!(range.wheel_at_bound(true, false));
+        assert!(!range.wheel_at_bound(true, true));
+        assert!(range.wheel_at_bound(false, true));
+        assert!(!range.wheel_at_bound(false, false));
+    }
+
+    #[gpui::test]
+    fn a_wheel_notch_steps_the_slider_value(cx: &mut gpui::TestAppContext) {
+        let (state, cx) = sized(
+            SliderState::new()
+                .min(0.)
+                .max(100.)
+                .step(10.)
+                .default_value(50.),
+            cx,
+        );
+        let lines = |y| ScrollEvent {
+            delta: ScrollDelta::Lines(gpui::point(0., y)),
+            ..Default::default()
+        };
+
+        let changed = state.update_in(cx, |state, window, cx| {
+            state.handle_wheel(Axis::Horizontal, &lines(1.), window, cx)
+        });
+        assert!(changed);
+        assert_eq!(
+            state.read_with(cx, |state, _| state.value()),
+            SliderValue::Single(60.)
+        );
+
+        let changed = state.update_in(cx, |state, window, cx| {
+            state.handle_wheel(Axis::Horizontal, &lines(-2.), window, cx)
+        });
+        assert!(changed);
+        assert_eq!(
+            state.read_with(cx, |state, _| state.value()),
+            SliderValue::Single(40.)
+        );
+    }
+
+    #[gpui::test]
+    fn a_wheel_moves_the_thumb_nearest_the_pointer(cx: &mut gpui::TestAppContext) {
+        let (state, cx) = sized(
+            SliderState::new()
+                .min(0.)
+                .max(100.)
+                .step(10.)
+                .default_value((20., 80.)),
+            cx,
+        );
+        let wheel = |x: f32| ScrollEvent {
+            position: gpui::point(px(x), px(0.)),
+            delta: ScrollDelta::Lines(gpui::point(0., 1.)),
+            ..Default::default()
+        };
+
+        // 25 is left of the range's center, so the start thumb moves.
+        let changed = state.update_in(cx, |state, window, cx| {
+            state.handle_wheel(Axis::Horizontal, &wheel(25.), window, cx)
+        });
+        assert!(changed);
+        assert_eq!(
+            state.read_with(cx, |state, _| state.value()),
+            SliderValue::Range(30., 80.)
+        );
+
+        // 85 is right of the remaining range's center, so the end thumb moves.
+        let changed = state.update_in(cx, |state, window, cx| {
+            state.handle_wheel(Axis::Horizontal, &wheel(85.), window, cx)
+        });
+        assert!(changed);
+        assert_eq!(
+            state.read_with(cx, |state, _| state.value()),
+            SliderValue::Range(30., 90.)
+        );
+    }
+
+    #[gpui::test]
+    fn a_wheel_at_the_bound_does_not_change_the_value(cx: &mut gpui::TestAppContext) {
+        let (state, cx) = sized(
+            SliderState::new()
+                .min(0.)
+                .max(100.)
+                .step(10.)
+                .default_value(100.),
+            cx,
+        );
+        let event = ScrollEvent {
+            delta: ScrollDelta::Lines(gpui::point(0., 1.)),
+            ..Default::default()
+        };
+
+        let changed = state.update_in(cx, |state, window, cx| {
+            state.handle_wheel(Axis::Horizontal, &event, window, cx)
+        });
+        assert!(!changed);
+        assert_eq!(
+            state.read_with(cx, |state, _| state.value()),
+            SliderValue::Single(100.)
+        );
+    }
+
+    fn scroll_over_slider(scroll_wheel: bool, cx: &mut gpui::TestAppContext) -> SliderValue {
+        struct WheelSlider {
+            state: Entity<SliderState>,
+            scroll_wheel: bool,
+        }
+
+        impl Render for WheelSlider {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                Slider::new(&self.state)
+                    .scroll_wheel(self.scroll_wheel)
+                    .w(px(100.))
+                    .h(px(20.))
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, cx| WheelSlider {
+            state: cx.new(|_| {
+                SliderState::new()
+                    .min(0.)
+                    .max(100.)
+                    .step(10.)
+                    .default_value(50.)
+            }),
+            scroll_wheel,
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_event(ScrollEvent {
+            position: gpui::point(px(10.), px(10.)),
+            delta: ScrollDelta::Lines(gpui::point(0., 1.)),
+            ..Default::default()
+        });
+
+        view.read_with(cx, |view, cx| view.state.read(cx).value())
+    }
+
+    #[gpui::test]
+    fn an_opted_in_scroll_over_the_slider_steps_its_value(cx: &mut gpui::TestAppContext) {
+        assert_eq!(scroll_over_slider(true, cx), SliderValue::Single(60.));
+    }
+
+    #[gpui::test]
+    fn a_scroll_over_a_default_slider_does_nothing(cx: &mut gpui::TestAppContext) {
+        assert_eq!(scroll_over_slider(false, cx), SliderValue::Single(50.));
     }
 
     /// A slider's bar beside a view that reads its state, under retained views.

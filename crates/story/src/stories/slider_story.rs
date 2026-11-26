@@ -21,6 +21,10 @@ pub struct SliderStory {
     slider1: Entity<SliderState>,
     slider1_value: f32,
     slider1_released_value: f32,
+    slider_scroll: Entity<SliderState>,
+    slider_scroll_value: f32,
+    slider_scroll_vertical: Entity<SliderState>,
+    slider_scroll_vertical_value: f32,
     slider3: Entity<SliderState>,
     slider3_released_value: SliderValue,
     slider_hsl: [Entity<SliderState>; 4],
@@ -61,6 +65,22 @@ impl SliderStory {
                 .max(255.)
                 .default_value(75.)
                 .step(15.)
+        });
+
+        let slider_scroll = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(100.)
+                .step(1.)
+                .default_value(50.)
+        });
+
+        let slider_scroll_vertical = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(100.)
+                .step(1.)
+                .default_value(50.)
         });
 
         let slider_hsl = [
@@ -171,6 +191,21 @@ impl SliderStory {
                     cx.notify();
                 }
             }),
+            cx.subscribe(&slider_scroll, |this, _, event: &SliderEvent, cx| {
+                if let SliderEvent::Change(value) = event {
+                    this.slider_scroll_value = value.start();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(
+                &slider_scroll_vertical,
+                |this, _, event: &SliderEvent, cx| {
+                    if let SliderEvent::Change(value) = event {
+                        this.slider_scroll_vertical_value = value.start();
+                        cx.notify();
+                    }
+                },
+            ),
         ];
 
         _subscritions.extend(
@@ -202,6 +237,10 @@ impl SliderStory {
             slider1_value: 75.,
             slider1_released_value: 75.,
             slider1,
+            slider_scroll,
+            slider_scroll_value: 50.,
+            slider_scroll_vertical,
+            slider_scroll_vertical_value: 50.,
             slider3_released_value: (12.0, 45.0).into(),
             slider3,
             slider_hsl,
@@ -282,8 +321,82 @@ impl Render for SliderStory {
                     ),
             )
             .child(
+                section("Scroll wheel")
+                    .description("Responds to the wheel only when the application opts in.")
+                    .w_128()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .w(px(360.))
+                            .gap_4()
+                            .p_4()
+                            .rounded(cx.theme().radius_lg)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().font_medium().child("Scroll to adjust"))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!("{}", self.slider_scroll_value)),
+                                    ),
+                            )
+                            .child(
+                                Slider::new(&self.slider_scroll)
+                                    .scroll_wheel(true)
+                                    .disabled(self.disabled),
+                            ),
+                    ),
+            )
+            .child(
+                section("Vertical scroll")
+                    .description("A vertical fader that responds to the wheel.")
+                    .w_128()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .w(px(360.))
+                            .gap_4()
+                            .p_4()
+                            .rounded(cx.theme().radius_lg)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().font_medium().child("Volume"))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "{}",
+                                                self.slider_scroll_vertical_value
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div().w_full().h(px(120.)).child(
+                                    Slider::new(&self.slider_scroll_vertical)
+                                        .vertical()
+                                        .scroll_wheel(true)
+                                        .w_full()
+                                        .disabled(self.disabled),
+                                ),
+                            ),
+                    ),
+            )
+            .child(
                 section("Range")
-                    .description("Choose minimum and maximum values together.")
+                    .description(
+                        "Choose minimum and maximum values together. The wheel moves \
+                         the thumb nearest the pointer.",
+                    )
                     .w_128()
                     .items_center()
                     .child(
@@ -305,7 +418,11 @@ impl Render for SliderStory {
                                             .child(format!("${}", self.slider3.read(cx).value())),
                                     ),
                             )
-                            .child(Slider::new(&self.slider3).disabled(self.disabled)),
+                            .child(
+                                Slider::new(&self.slider3)
+                                    .scroll_wheel(true)
+                                    .disabled(self.disabled),
+                            ),
                     ),
             )
             .child(
