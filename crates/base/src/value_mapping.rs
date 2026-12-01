@@ -60,4 +60,65 @@ impl ValueMapping {
     pub fn is_logarithmic(&self) -> bool {
         matches!(self, Self::Logarithmic)
     }
+
+    /// `percentage` in `0..=1` as a value inside `min..=max`.
+    pub(crate) fn value_at(&self, percentage: f32, min: f32, max: f32) -> f32 {
+        match self {
+            Self::Linear => min + (max - min) * percentage,
+            Self::Logarithmic => {
+                let base = max / min;
+                (base.powf(percentage) * min).clamp(min, max)
+            }
+            Self::Custom {
+                from_normalized, ..
+            } => {
+                let percentage = if percentage.is_finite() {
+                    percentage.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let value = from_normalized(percentage);
+                if value.is_finite() {
+                    // Not `clamp`: while a builder is between its `min` and `max`,
+                    // `min` can stand above `max`.
+                    value.min(max).max(min)
+                } else {
+                    min
+                }
+            }
+        }
+    }
+
+    /// `value` inside `min..=max` as a percentage in `0..=1`.
+    pub(crate) fn percentage_at(&self, value: f32, min: f32, max: f32) -> f32 {
+        match self {
+            Self::Linear => {
+                let range = max - min;
+                if range <= 0.0 {
+                    0.0
+                } else {
+                    (value - min) / range
+                }
+            }
+            Self::Logarithmic => {
+                let base = max / min;
+                (value / min).log(base).clamp(0.0, 1.0)
+            }
+            Self::Custom { to_normalized, .. } => {
+                // Not `clamp`: while a builder is between its `min` and `max`,
+                // `min` can stand above `max`.
+                let value = if value.is_finite() {
+                    value.min(max).max(min)
+                } else {
+                    min
+                };
+                let percentage = to_normalized(value);
+                if percentage.is_finite() {
+                    percentage.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
 }

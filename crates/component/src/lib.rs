@@ -55,6 +55,7 @@ pub mod history;
 pub mod hover_card;
 pub mod input;
 pub mod kbd;
+pub mod knob;
 pub mod label;
 pub mod link;
 pub mod list;

@@ -336,67 +336,13 @@ impl SliderState {
     /// Converts a value between 0.0 and 1.0 to a value between the minimum and maximum value,
     /// depending on the chosen mapping.
     fn percentage_to_value(&self, percentage: f32) -> f32 {
-        match &self.mapping {
-            ValueMapping::Linear => self.min + (self.max - self.min) * percentage,
-            ValueMapping::Logarithmic => {
-                // when percentage is 0, this simplifies to (max/min)^0 * min = 1 * min = min
-                // when percentage is 1, this simplifies to (max/min)^1 * min = (max*min)/min = max
-                // we clamp just to make sure we don't have issue with floating point precision
-                let base = self.max / self.min;
-                (base.powf(percentage) * self.min).clamp(self.min, self.max)
-            }
-            ValueMapping::Custom {
-                from_normalized, ..
-            } => {
-                let percentage = if percentage.is_finite() {
-                    percentage.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let value = from_normalized(percentage);
-                if value.is_finite() {
-                    // Not `clamp`: while a builder is between its `min` and `max`,
-                    // `min` can stand above `max`.
-                    value.min(self.max).max(self.min)
-                } else {
-                    self.min
-                }
-            }
-        }
+        self.mapping.value_at(percentage, self.min, self.max)
     }
 
     /// Converts a value between the minimum and maximum value to a value between 0.0 and 1.0,
     /// depending on the chosen mapping.
     fn value_to_percentage(&self, value: f32) -> f32 {
-        match &self.mapping {
-            ValueMapping::Linear => {
-                let range = self.max - self.min;
-                if range <= 0.0 {
-                    0.0
-                } else {
-                    (value - self.min) / range
-                }
-            }
-            ValueMapping::Logarithmic => {
-                let base = self.max / self.min;
-                (value / self.min).log(base).clamp(0.0, 1.0)
-            }
-            ValueMapping::Custom { to_normalized, .. } => {
-                // Not `clamp`: while a builder is between its `min` and `max`,
-                // `min` can stand above `max`.
-                let value = if value.is_finite() {
-                    value.min(self.max).max(self.min)
-                } else {
-                    self.min
-                };
-                let percentage = to_normalized(value);
-                if percentage.is_finite() {
-                    percentage.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                }
-            }
-        }
+        self.mapping.percentage_at(value, self.min, self.max)
     }
 
     fn update_thumb_pos(&mut self) {
@@ -574,13 +520,13 @@ fn key_delta(keystroke: &Keystroke, axis: Axis, rtl: bool, step: f32, range: f32
 }
 
 /// Whether `step` divides the range into steps: a positive finite number.
-fn is_step(step: f32) -> bool {
+pub(crate) fn is_step(step: f32) -> bool {
     step > 0. && step.is_finite()
 }
 
 /// `value` on the nearest step counted from `min`, kept inside the range. A step that is
 /// not a positive finite number leaves the value continuous.
-fn snap_to_step(value: f32, min: f32, max: f32, step: f32) -> f32 {
+pub(crate) fn snap_to_step(value: f32, min: f32, max: f32, step: f32) -> f32 {
     if !is_step(step) {
         return value;
     }
